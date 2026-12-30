@@ -1,0 +1,6 @@
+{
+  "name": "Âm Thanh — Nghe Nhạc YouTube Chỉ Âm Thanh",
+  "description": "Ứng dụng nghe nhạc YouTube chất lượng cao, chỉ âm thanh không cần hình, hỗ trợ chạy nền màn hình khóa, hẹn giờ tắt, lời đồng bộ và danh sách phát cá nhân.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
