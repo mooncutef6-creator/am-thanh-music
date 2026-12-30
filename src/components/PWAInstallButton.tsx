@@ -87,9 +87,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             ) : (
               <div className="mt-4 space-y-3 text-sm leading-relaxed text-zinc-300">
                 <p className="text-xs text-zinc-400">
-                  Với <strong className="text-zinc-200">Xiaomi 17 Pro Max (HyperOS nội địa Trung Quốc)</strong>,
-                  nên mở bằng <strong className="text-zinc-200">Chrome</strong> hoặc{' '}
-                  <strong className="text-zinc-200">Firefox</strong> (tránh trình duyệt Mi Browser CN hay ngắt nhạc nền).
+                  Trên <strong className="text-zinc-200">Xiaomi 17 Pro Max (HyperOS CN)</strong>, trình duyệt{' '}
+                  <strong className="text-zinc-200">Chrome</strong> luôn bị YouTube tự dừng khi khóa màn hình / ấn Home.
+                  Khuyên dùng <strong className="text-amber-400">Brave Browser</strong> (Cài đặt → Phương tiện → Bật{' '}
+                  <strong className="text-zinc-200">Phát nền / Background play</strong>) để nghe xuyên màn hình khóa 100%!
                 </p>
                 <ol className="space-y-2.5 text-sm">
                   <li className="flex items-start gap-2.5">
@@ -98,7 +99,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
                   </li>
                   <li className="flex items-start gap-2.5">
                     <span className="font-mono text-amber-400">2.</span>
-                    <span>Vào <strong>Cài đặt → Ứng dụng → Quản lý ứng dụng</strong> → chọn Chrome/Firefox/AmThanh.</span>
+                    <span>Vào <strong>Cài đặt → Ứng dụng → Quản lý ứng dụng</strong> → chọn Brave / Firefox / AmThanh.</span>
                   </li>
                   <li className="flex items-start gap-2.5">
                     <span className="font-mono text-amber-400">3.</span>

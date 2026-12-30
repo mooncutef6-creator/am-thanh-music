@@ -82,6 +82,40 @@ const QUALITY_MAP: Record<QualityTier, string> = {
   saver: 'small',
 };
 
+/**
+ * Generates a tiny 1-second silent PCM WAV blob URL once.
+ * Keeps a native HTML5 <audio> session active alongside the YouTube iframe
+ * so mobile OS notification shades, HyperIsland, and Bluetooth headsets stay bound to this app.
+ */
+let cachedSilentWavUrl: string | null = null;
+function getSilentWavUrl(): string {
+  if (cachedSilentWavUrl) return cachedSilentWavUrl;
+  const sampleRate = 8000;
+  const numSamples = sampleRate; // 1 second
+  const dataSize = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  cachedSilentWavUrl = URL.createObjectURL(blob);
+  return cachedSilentWavUrl;
+}
+
 function requestPreferredQuality(player: YTPlayer, tier: QualityTier) {
   const target = QUALITY_MAP[tier];
   try {
@@ -143,9 +177,12 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     ref
   ) => {
     const mountRef = useRef<HTMLDivElement | null>(null);
+    const keepAliveAudioRef = useRef<HTMLAudioElement | null>(null);
     const playerRef = useRef<YTPlayer | null>(null);
     const readyRef = useRef(false);
     const loadedIdRef = useRef<string | null>(null);
+    const userWantsPlayRef = useRef(false);
+    const bgRetryCountRef = useRef(0);
     const callbacksRef = useRef({
       onStateChange,
       onProgress,
@@ -173,13 +210,38 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     latestRateRef.current = playbackRate;
     latestQualityRef.current = qualityTier;
 
+    const startKeepAlive = () => {
+      const el = keepAliveAudioRef.current;
+      if (!el) return;
+      if (!el.src) {
+        el.src = getSilentWavUrl();
+      }
+      el.volume = 0.001;
+      void el.play().catch(() => {});
+    };
+
+    const stopKeepAlive = () => {
+      const el = keepAliveAudioRef.current;
+      if (!el) return;
+      try {
+        el.pause();
+      } catch {
+        // Ignore
+      }
+    };
+
     useImperativeHandle(ref, () => ({
       play: () => {
+        userWantsPlayRef.current = true;
+        bgRetryCountRef.current = 0;
+        startKeepAlive();
         if (readyRef.current && playerRef.current) {
           playerRef.current.playVideo();
         }
       },
       pause: () => {
+        userWantsPlayRef.current = false;
+        stopKeepAlive();
         if (readyRef.current && playerRef.current) {
           playerRef.current.pauseVideo();
         }
@@ -238,6 +300,8 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                 const t = pendingTrackRef.current;
                 pendingTrackRef.current = null;
                 loadedIdRef.current = t.id;
+                userWantsPlayRef.current = true;
+                startKeepAlive();
                 e.target.loadVideoById({
                   videoId: t.id,
                   suggestedQuality: QUALITY_MAP[latestQualityRef.current],
@@ -252,6 +316,9 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
             onStateChange: (e) => {
               const s = e.data;
               if (s === 1) {
+                userWantsPlayRef.current = true;
+                bgRetryCountRef.current = 0;
+                startKeepAlive();
                 callbacksRef.current.onStateChange('playing');
                 requestPreferredQuality(e.target, latestQualityRef.current);
                 try {
@@ -265,6 +332,27 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                   navigator.mediaSession.playbackState = 'playing';
                 }
               } else if (s === 2) {
+                // If page was backgrounded/locked and the user did NOT click pause,
+                // attempt gentle background resume (works on Brave / Firefox / Desktop site mode)
+                if (
+                  document.visibilityState === 'hidden' &&
+                  userWantsPlayRef.current &&
+                  bgRetryCountRef.current < 2
+                ) {
+                  bgRetryCountRef.current += 1;
+                  window.setTimeout(() => {
+                    if (userWantsPlayRef.current && playerRef.current) {
+                      try {
+                        startKeepAlive();
+                        playerRef.current.playVideo();
+                      } catch {
+                        // Browser blocked background resume
+                      }
+                    }
+                  }, 180);
+                  return;
+                }
+                stopKeepAlive();
                 callbacksRef.current.onStateChange('paused');
                 if ('mediaSession' in navigator) {
                   navigator.mediaSession.playbackState = 'paused';
@@ -286,6 +374,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
 
       return () => {
         disposed = true;
+        stopKeepAlive();
         try {
           playerRef.current?.destroy();
         } catch {
@@ -300,6 +389,9 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     useEffect(() => {
       if (!track) return;
       if (loadedIdRef.current === track.id) return;
+      userWantsPlayRef.current = true;
+      bgRetryCountRef.current = 0;
+      startKeepAlive();
       if (readyRef.current && playerRef.current) {
         loadedIdRef.current = track.id;
         playerRef.current.loadVideoById({
@@ -311,6 +403,26 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         pendingTrackRef.current = track;
       }
     }, [track]);
+
+    // Nudge resume on visibility hidden if browser supports background audio (e.g. Brave / Firefox)
+    useEffect(() => {
+      const onVisibility = () => {
+        if (document.visibilityState === 'hidden' && userWantsPlayRef.current) {
+          startKeepAlive();
+        } else if (document.visibilityState === 'visible' && userWantsPlayRef.current && playerRef.current) {
+          bgRetryCountRef.current = 0;
+          try {
+            if (playerRef.current.getPlayerState?.() === 2) {
+              playerRef.current.playVideo();
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => document.removeEventListener('visibilitychange', onVisibility);
+    }, []);
 
     // Sync volume + sleep fade-out multiplier
     useEffect(() => {
@@ -390,9 +502,21 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         }
       };
 
-      safeSet('play', () => playerRef.current?.playVideo());
-      safeSet('pause', () => playerRef.current?.pauseVideo());
-      safeSet('stop', () => playerRef.current?.pauseVideo());
+      safeSet('play', () => {
+        userWantsPlayRef.current = true;
+        startKeepAlive();
+        playerRef.current?.playVideo();
+      });
+      safeSet('pause', () => {
+        userWantsPlayRef.current = false;
+        stopKeepAlive();
+        playerRef.current?.pauseVideo();
+      });
+      safeSet('stop', () => {
+        userWantsPlayRef.current = false;
+        stopKeepAlive();
+        playerRef.current?.pauseVideo();
+      });
       safeSet('previoustrack', () => callbacksRef.current.onMediaPrev());
       safeSet('nexttrack', () => callbacksRef.current.onMediaNext());
       safeSet('seekto', (details) => {
@@ -422,16 +546,20 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         : 'h-[240px] w-[426px]';
 
     return (
-      <div
-        className={
-          showVideo && track
-            ? 'fixed bottom-[calc(132px+env(safe-area-inset-bottom,0px))] right-4 z-30 aspect-video w-64 overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl sm:w-80 lg:bottom-28 lg:right-6'
-            : `pointer-events-none fixed -left-[9999px] top-0 overflow-hidden opacity-0 ${hiddenSize}`
-        }
-        aria-hidden={!showVideo}
-      >
-        <div ref={mountRef} className="h-full w-full" />
-      </div>
+      <>
+        {/* Silent native audio element keeps OS media controls & background session alive */}
+        <audio ref={keepAliveAudioRef} loop playsInline preload="auto" className="hidden" aria-hidden="true" />
+        <div
+          className={
+            showVideo && track
+              ? 'fixed bottom-[calc(132px+env(safe-area-inset-bottom,0px))] right-4 z-30 aspect-video w-64 overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl sm:w-80 lg:bottom-28 lg:right-6'
+              : `pointer-events-none fixed -left-[9999px] top-0 overflow-hidden opacity-0 ${hiddenSize}`
+          }
+          aria-hidden={!showVideo}
+        >
+          <div ref={mountRef} className="h-full w-full" />
+        </div>
+      </>
     );
   }
 );

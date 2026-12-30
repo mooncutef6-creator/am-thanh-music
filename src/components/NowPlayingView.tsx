@@ -644,7 +644,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   <div className="text-xs leading-relaxed text-zinc-300">
                     <p className="font-semibold text-zinc-100">Tối ưu riêng cho Xiaomi 17 Pro Max (HyperOS nội địa TQ)</p>
                     <ul className="mt-1.5 space-y-1 text-zinc-400">
-                      <li>• Dùng <strong>Firefox Android</strong> hoặc <strong>Chrome</strong> (tránh trình duyệt Mi Browser CN hay ngắt tiếng nền).</li>
+                      <li>• <strong>Quan trọng nhất (để khóa màn hình / ấn Home không mất nhạc):</strong> mở bằng <strong>Brave Browser</strong> (bật <em>Cài đặt → Phương tiện → Phát nền</em>) hoặc <strong>Firefox</strong> (+ tiện ích <em>Video Background Play Fix</em>). Chrome thường bị YouTube tự ngắt khi ẩn màn hình.</li>
                       <li>• Bật <strong>Tự khởi chạy (自启动)</strong> + chọn <strong>Tiết kiệm pin → Không hạn chế (无限制)</strong> + <strong>Khóa 🔒 trong Đa nhiệm</strong>.</li>
                       <li>• Khi ngủ: bấm nút <strong>Màn đen AMOLED</strong> (có dịch chuyển pixel nhẹ chống lưu ảnh OLED) để nghe xuyên đêm cực ổn định.</li>
                       <li>• Tai nghe Bluetooth: vào Cài đặt nhà phát triển / Bluetooth chọn codec <strong>LHDC / LDAC</strong> và để hiệu ứng âm thanh Xiaomi ở mức cân bằng để tránh méo tiếng.</li>

@@ -83,7 +83,13 @@ const STORAGE_KEYS = {
   history: 'amthanh_history_v1',
   recentSearches: 'amthanh_recent_searches_v1',
   prefs: 'amthanh_prefs_v1',
+  trendingCache: 'amthanh_trending_cache_v1',
 };
+
+interface CachedTrendingEntry {
+  tracks: Track[];
+  updatedAt: string;
+}
 
 interface StoredPrefs {
   volume: number;
@@ -108,8 +114,10 @@ export default function App() {
   const [sourceMode, setSourceMode] = useState<'music' | 'video'>('music');
   const [trendingTracks, setTrendingTracks] = useState<Track[]>([]);
   const [trendingLoading, setTrendingLoading] = useState(true);
+  const [trendingRefreshing, setTrendingRefreshing] = useState(false);
   const [trendingError, setTrendingError] = useState<string | null>(null);
   const [trendingUpdatedAt, setTrendingUpdatedAt] = useState<string | null>(null);
+  const trendingReqIdRef = useRef(0);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -209,22 +217,55 @@ export default function App() {
     [volume, qualityTier, autoRadio, playbackRate]
   );
 
-  // Fetch live trending music/videos
+  // Fetch live trending music/videos with instant localStorage cache + silent refresh
   const loadTrending = useCallback(
     async (cat: string, mode: 'music' | 'video', refresh = false) => {
-      setTrendingLoading(true);
-      setTrendingError(null);
+      const reqId = ++trendingReqIdRef.current;
+      const cacheKey = `${cat}:${mode}`;
+      const cacheMap = loadStorage<Record<string, CachedTrendingEntry>>(STORAGE_KEYS.trendingCache, {});
+      const cached = cacheMap[cacheKey];
+      const hasCached = Boolean(cached && Array.isArray(cached.tracks) && cached.tracks.length > 0);
+
+      if (hasCached && cached) {
+        setTrendingTracks(cached.tracks);
+        setTrendingUpdatedAt(cached.updatedAt);
+        setTrendingError(null);
+        setTrendingLoading(false);
+        setTrendingRefreshing(true);
+      } else {
+        setTrendingLoading(true);
+        setTrendingRefreshing(false);
+        setTrendingError(null);
+      }
+
       try {
         const res = await fetchTrending(cat, mode, refresh);
+        if (reqId !== trendingReqIdRef.current) return;
         setTrendingTracks(res.tracks);
         setTrendingUpdatedAt(res.updatedAt);
+        setTrendingError(null);
+        if (res.tracks.length > 0) {
+          const latestMap = loadStorage<Record<string, CachedTrendingEntry>>(STORAGE_KEYS.trendingCache, {});
+          latestMap[cacheKey] = { tracks: res.tracks, updatedAt: res.updatedAt };
+          saveStorage(STORAGE_KEYS.trendingCache, latestMap);
+        }
       } catch (err) {
-        setTrendingError(err instanceof Error ? err.message : 'Không thể tải nhạc mới từ YouTube.');
+        if (reqId !== trendingReqIdRef.current) return;
+        if (hasCached) {
+          if (refresh) {
+            showToast('Máy chủ đang bận, tạm hiển thị danh sách đã lưu.');
+          }
+        } else {
+          setTrendingError(err instanceof Error ? err.message : 'Không thể tải nhạc mới từ YouTube.');
+        }
       } finally {
-        setTrendingLoading(false);
+        if (reqId === trendingReqIdRef.current) {
+          setTrendingLoading(false);
+          setTrendingRefreshing(false);
+        }
       }
     },
-    []
+    [showToast]
   );
 
   useEffect(() => {
@@ -904,10 +945,10 @@ export default function App() {
               <img
                 src={HERO_IMG}
                 alt="Tai nghe phòng thu và đồng hồ âm thanh"
-                className="h-[220px] w-full object-cover object-center opacity-55 sm:h-[260px] lg:h-[290px]"
+                className="absolute inset-0 h-full w-full object-cover object-center opacity-55"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/65 to-transparent sm:bg-gradient-to-r sm:from-[#09090B] sm:via-[#09090B]/75 sm:to-transparent" />
-              <div className="absolute inset-0 flex flex-col justify-end p-5 sm:justify-center sm:p-8 lg:max-w-2xl">
+              <div className="relative z-10 flex min-h-[260px] flex-col justify-end p-5 sm:min-h-[280px] sm:justify-center sm:p-8 lg:min-h-[300px] lg:max-w-2xl">
                 <p className="text-xs font-medium text-amber-400">
                   Chỉ âm thanh · Cập nhật trực tiếp từ YouTube
                 </p>
@@ -1034,13 +1075,13 @@ export default function App() {
                     title="Tải mới từ YouTube"
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]"
                   >
-                    <RefreshCw className={`h-4 w-4 ${trendingLoading ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`h-4 w-4 ${trendingLoading || trendingRefreshing ? 'animate-spin' : ''}`} />
                   </button>
                 </div>
               </div>
 
               {/* Category Filter Bar */}
-              <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
+              <div className="no-scrollbar mt-4 flex gap-2 overflow-x-auto pb-1">
                 {CATEGORIES.map((cat) => (
                   <button
                     key={cat.id}

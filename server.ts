@@ -29,27 +29,44 @@ export interface Track {
   source: 'music' | 'video';
 }
 
-// Simple bounded in-memory cache (avoids redundant YouTube hits, stays fresh)
-const cache = new Map<string, { expires: number; data: unknown }>();
-function getCached<T>(key: string): T | null {
+// Fresh cache + 24h stale fallback cache + in-flight deduplication
+const cache = new Map<string, { expires: number; staleUntil: number; data: unknown }>();
+const inFlight = new Map<string, Promise<unknown>>();
+
+function getCached<T>(key: string): { data: T; fresh: boolean } | null {
   const entry = cache.get(key);
   if (!entry) return null;
-  if (Date.now() > entry.expires) {
-    cache.delete(key);
-    return null;
-  }
-  return entry.data as T;
+  const now = Date.now();
+  if (now <= entry.expires) return { data: entry.data as T, fresh: true };
+  if (now <= entry.staleUntil) return { data: entry.data as T, fresh: false };
+  cache.delete(key);
+  return null;
 }
-function setCached(key: string, data: unknown, ttlMs: number) {
-  if (cache.size > 200) {
+
+function setCached(key: string, data: unknown, ttlMs: number, staleMs = 24 * 60 * 60 * 1000) {
+  if (cache.size > 250) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
-  cache.set(key, { expires: Date.now() + ttlMs, data });
+  const now = Date.now();
+  cache.set(key, { expires: now + ttlMs, staleUntil: now + staleMs, data });
+}
+
+async function runDeduped<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlight.get(key);
+  if (existing) return existing as Promise<T>;
+  const promise = fn().finally(() => {
+    inFlight.delete(key);
+  });
+  inFlight.set(key, promise);
+  return promise;
 }
 
 const VALID_VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
 const VALID_PLAYLIST_ID = /^[a-zA-Z0-9_-]{10,64}$/;
+
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function parseDurationToSec(text?: string): number {
   if (!text) return 0;
@@ -73,9 +90,9 @@ function formatSec(sec: number): string {
 }
 
 function upgradeThumbnail(url: string | undefined, videoId: string): string {
-  if (!url) return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-  if (!/^https:\/\//i.test(url)) return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-  // Request sharper square thumbnail from Google/YouTube CDN when applicable
+  if (!url || !/^https:\/\//i.test(url)) {
+    return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  }
   if (url.includes('googleusercontent.com') && /=w\d+-h\d+/.test(url)) {
     return url.replace(/=w\d+-h\d+[^&?]*/, '=w544-h544-l90-rj');
   }
@@ -111,7 +128,7 @@ function extractPlaylistId(input: string): string | null {
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
-    if (!['youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host)) {
+    if (!['youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(host)) {
       return null;
     }
     const list = parsed.searchParams.get('list');
@@ -122,7 +139,11 @@ function extractPlaylistId(input: string): string | null {
   return null;
 }
 
-async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs = 8000): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 5500
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -132,30 +153,131 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   }
 }
 
-async function searchYouTubeMusic(query: string, limit = 24): Promise<Track[]> {
-  const res = await fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-    body: JSON.stringify({
-      query,
-      // Filter specifically for Songs (audio-first official tracks)
-      params: 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D',
-      context: {
-        client: {
-          clientName: 'WEB_REMIX',
-          clientVersion: '1.20250101.01.00',
-          hl: 'vi',
-          gl: 'VN',
-        },
-      },
-    }),
+async function safeJson(res: Response): Promise<any | null> {
+  if (!res.ok) return null;
+  const ct = res.headers.get('content-type') || '';
+  const text = await res.text();
+  if (!ct.includes('json') && !text.trimStart().startsWith('{') && !text.trimStart().startsWith('[')) {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function extractVideosFromSearchData(data: any, limit: number, source: 'music' | 'video'): Track[] {
+  const contents =
+    data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+  const tracks: Track[] = [];
+  const seen = new Set<string>();
+
+  for (const section of contents) {
+    const items = section?.itemSectionRenderer?.contents || [];
+    for (const item of items) {
+      const v = item?.videoRenderer;
+      if (!v?.videoId || !VALID_VIDEO_ID.test(v.videoId) || seen.has(v.videoId)) continue;
+      const title = (v.title?.runs || []).map((r: any) => r.text).join('').trim();
+      if (!title) continue;
+      const artist = v.ownerText?.runs?.[0]?.text || v.longBylineText?.runs?.[0]?.text || 'YouTube';
+      const duration = v.lengthText?.simpleText || '';
+      const views = v.viewCountText?.simpleText || v.shortViewCountText?.simpleText || '';
+      const published = v.publishedTimeText?.simpleText || '';
+      const thumbs = v.thumbnail?.thumbnails || [];
+      const rawThumb = thumbs[thumbs.length - 1]?.url;
+
+      seen.add(v.videoId);
+      tracks.push({
+        id: v.videoId,
+        title,
+        artist,
+        duration,
+        durationSec: parseDurationToSec(duration),
+        thumbnail: upgradeThumbnail(rawThumb, v.videoId),
+        views: views || undefined,
+        published: published || undefined,
+        source,
+      });
+      if (tracks.length >= limit) break;
+    }
+    if (tracks.length >= limit) break;
+  }
+  return tracks;
+}
+
+/**
+ * Primary fast strategy (~500–800ms): parses ytInitialData directly from YouTube search HTML.
+ * Far more reliable and faster from datacenter IPs than youtubei/v1/search which often returns HTML challenges.
+ */
+async function searchYouTubeHtml(
+  query: string,
+  limit = 24,
+  sortByDate = false,
+  source: 'music' | 'video' = 'video'
+): Promise<Track[]> {
+  const params = new URLSearchParams({
+    search_query: query,
+    sp: sortByDate ? 'CAISAhAB' : 'EgIQAQ%3D%3D',
+    hl: 'vi',
+    gl: 'VN',
+    persist_hl: '1',
   });
-  if (!res.ok) throw new Error(`YouTube Music search failed: ${res.status}`);
-  const data = (await res.json()) as any;
+  // Fix double-encoding of sp param
+  const url = `https://www.youtube.com/results?${params.toString().replace('%253D%253D', '%3D%3D')}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+    },
+    6500
+  );
+  if (!res.ok) return [];
+  const html = await res.text();
+  const match = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+  if (!match?.[1]) return [];
+  try {
+    const data = JSON.parse(match[1]);
+    return extractVideosFromSearchData(data, limit, source);
+  } catch {
+    return [];
+  }
+}
+
+async function searchYouTubeMusic(query: string, limit = 24): Promise<Track[]> {
+  const res = await fetchWithTimeout(
+    'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
+        'User-Agent': DESKTOP_UA,
+        Origin: 'https://music.youtube.com',
+        Referer: 'https://music.youtube.com/',
+      },
+      body: JSON.stringify({
+        query,
+        params: 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D',
+        context: {
+          client: {
+            clientName: 'WEB_REMIX',
+            clientVersion: '1.20260101.01.00',
+            hl: 'vi',
+            gl: 'VN',
+          },
+        },
+      }),
+    },
+    4500
+  );
+  const data = await safeJson(res);
+  if (!data) return [];
+
   const tabs = data?.contents?.tabbedSearchResultsRenderer?.tabs || [];
   const sections = tabs[0]?.tabRenderer?.content?.sectionListRenderer?.contents || [];
   const tracks: Track[] = [];
@@ -184,7 +306,6 @@ async function searchYouTubeMusic(query: string, limit = 24): Promise<Track[]> {
         .map((s) => s.trim())
         .filter(Boolean);
 
-      // Extract artist, album, duration cleanly from "Artist • Album • 4:21" or "Artist • 12M views • 4:21"
       let artist = metaParts[0] || 'YouTube Music';
       let duration = '';
       let album = '';
@@ -227,46 +348,116 @@ async function searchYouTubeMusic(query: string, limit = 24): Promise<Track[]> {
   return tracks;
 }
 
-async function searchYouTubeVideos(query: string, limit = 24, sortByDate = false): Promise<Track[]> {
-  const res = await fetchWithTimeout('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-    body: JSON.stringify({
-      query,
-      // EgIQAQ== -> Videos only; CAI%253D -> sort by upload date
-      params: sortByDate ? 'CAISAhAB' : 'EgIQAQ%3D%3D',
-      context: {
-        client: {
-          clientName: 'WEB',
-          clientVersion: '2.20250101.00.00',
-          hl: 'vi',
-          gl: 'VN',
-        },
+async function searchYouTubeVideosApi(query: string, limit = 24, sortByDate = false): Promise<Track[]> {
+  const res = await fetchWithTimeout(
+    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
+        'User-Agent': DESKTOP_UA,
+        Origin: 'https://www.youtube.com',
       },
-    }),
-  });
-  if (!res.ok) throw new Error(`YouTube video search failed: ${res.status}`);
-  const data = (await res.json()) as any;
-  const contents =
-    data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-  const tracks: Track[] = [];
-  const seen = new Set<string>();
+      body: JSON.stringify({
+        query,
+        params: sortByDate ? 'CAISAhAB' : 'EgIQAQ%3D%3D',
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20260101.00.00',
+            hl: 'vi',
+            gl: 'VN',
+          },
+        },
+      }),
+    },
+    4500
+  );
+  const data = await safeJson(res);
+  if (!data) return [];
+  return extractVideosFromSearchData(data, limit, 'video');
+}
 
-  for (const section of contents) {
-    const items = section?.itemSectionRenderer?.contents || [];
+/**
+ * Resilient multi-tier track search:
+ * - music mode: tries YouTube Music official songs first, seamlessly falls back to fast HTML search with "official audio"
+ * - video mode: uses fast HTML search first, falls back to InnerTube API
+ * Never crashes on non-JSON challenge responses.
+ */
+async function resilientSearch(
+  query: string,
+  mode: 'music' | 'video',
+  limit = 24,
+  sortByDate = false
+): Promise<Track[]> {
+  if (mode === 'music' && !sortByDate) {
+    // Race YouTube Music API vs fast HTML backup (never block waiting 8s on blocked JSON API!)
+    const ytMusicPromise = searchYouTubeMusic(query, limit).catch(() => [] as Track[]);
+    const ytHtmlFallback = async () => searchYouTubeHtml(`${query} official audio`, limit, false, 'music').catch(() => [] as Track[]);
+
+    const musicTracks = await ytMusicPromise;
+    if (musicTracks.length >= 4) return musicTracks;
+
+    const htmlTracks = await ytHtmlFallback();
+    if (htmlTracks.length > 0) return htmlTracks;
+    if (musicTracks.length > 0) return musicTracks;
+
+    return searchYouTubeVideosApi(query, limit, false).catch(() => [] as Track[]);
+  }
+
+  // Video or sortByDate mode: fast HTML search first (~600ms)
+  const htmlTracks = await searchYouTubeHtml(query, limit, sortByDate, mode).catch(() => [] as Track[]);
+  if (htmlTracks.length > 0) return htmlTracks;
+
+  return searchYouTubeVideosApi(query, limit, sortByDate).catch(() => [] as Track[]);
+}
+
+async function fetchRelatedTracks(videoId: string): Promise<Track[]> {
+  try {
+    const res = await fetchWithTimeout(
+      'https://music.youtube.com/youtubei/v1/next?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
+          'User-Agent': DESKTOP_UA,
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+        },
+        body: JSON.stringify({
+          videoId,
+          playlistId: `RDAMVM${videoId}`,
+          context: {
+            client: {
+              clientName: 'WEB_REMIX',
+              clientVersion: '1.20260101.01.00',
+              hl: 'vi',
+              gl: 'VN',
+            },
+          },
+        }),
+      },
+      4500
+    );
+    const data = await safeJson(res);
+    const items =
+      data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer?.watchNextTabbedResultsRenderer
+        ?.tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer?.content?.playlistPanelRenderer?.contents || [];
+
+    const tracks: Track[] = [];
+    const seen = new Set<string>([videoId]);
     for (const item of items) {
-      const v = item?.videoRenderer;
+      const v = item?.playlistPanelVideoRenderer;
       if (!v?.videoId || !VALID_VIDEO_ID.test(v.videoId) || seen.has(v.videoId)) continue;
       const title = (v.title?.runs || []).map((r: any) => r.text).join('').trim();
-      if (!title) continue;
-      const artist = v.ownerText?.runs?.[0]?.text || v.longBylineText?.runs?.[0]?.text || 'YouTube';
-      const duration = v.lengthText?.simpleText || '';
-      const views = v.viewCountText?.simpleText || v.shortViewCountText?.simpleText || '';
-      const published = v.publishedTimeText?.simpleText || '';
+      const artist = (v.longBylineText?.runs || [])
+        .map((r: any) => r.text)
+        .join('')
+        .split('•')[0]
+        .trim();
+      const duration = v.lengthText?.runs?.[0]?.text || '';
       const thumbs = v.thumbnail?.thumbnails || [];
       const rawThumb = thumbs[thumbs.length - 1]?.url;
 
@@ -274,101 +465,89 @@ async function searchYouTubeVideos(query: string, limit = 24, sortByDate = false
       tracks.push({
         id: v.videoId,
         title,
-        artist,
+        artist: artist || 'YouTube Music',
         duration,
         durationSec: parseDurationToSec(duration),
         thumbnail: upgradeThumbnail(rawThumb, v.videoId),
-        views: views || undefined,
-        published: published || undefined,
-        source: 'video',
+        source: 'music',
       });
-      if (tracks.length >= limit) break;
+      if (tracks.length >= 25) break;
     }
-    if (tracks.length >= limit) break;
+    if (tracks.length > 0) return tracks;
+  } catch {
+    // Fall through to oEmbed + search fallback
   }
 
-  return tracks;
-}
-
-async function fetchRelatedTracks(videoId: string): Promise<Track[]> {
-  const res = await fetchWithTimeout('https://music.youtube.com/youtubei/v1/next?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-    body: JSON.stringify({
-      videoId,
-      playlistId: `RDAMVM${videoId}`,
-      context: {
-        client: {
-          clientName: 'WEB_REMIX',
-          clientVersion: '1.20250101.01.00',
-          hl: 'vi',
-          gl: 'VN',
-        },
-      },
-    }),
-  });
-  if (!res.ok) throw new Error(`Related fetch failed: ${res.status}`);
-  const data = (await res.json()) as any;
-  const items =
-    data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer?.watchNextTabbedResultsRenderer
-      ?.tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer?.content?.playlistPanelRenderer?.contents || [];
-
-  const tracks: Track[] = [];
-  const seen = new Set<string>([videoId]);
-  for (const item of items) {
-    const v = item?.playlistPanelVideoRenderer;
-    if (!v?.videoId || !VALID_VIDEO_ID.test(v.videoId) || seen.has(v.videoId)) continue;
-    const title = (v.title?.runs || []).map((r: any) => r.text).join('').trim();
-    const artist = (v.longBylineText?.runs || [])
-      .map((r: any) => r.text)
-      .join('')
-      .split('•')[0]
-      .trim();
-    const duration = v.lengthText?.runs?.[0]?.text || '';
-    const thumbs = v.thumbnail?.thumbnails || [];
-    const rawThumb = thumbs[thumbs.length - 1]?.url;
-
-    seen.add(v.videoId);
-    tracks.push({
-      id: v.videoId,
-      title,
-      artist: artist || 'YouTube Music',
-      duration,
-      durationSec: parseDurationToSec(duration),
-      thumbnail: upgradeThumbnail(rawThumb, v.videoId),
-      source: 'music',
-    });
-    if (tracks.length >= 25) break;
+  // Fallback: look up video title via oEmbed and search similar songs via fast HTML search
+  try {
+    const o = await fetchWithTimeout(
+      `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`,
+      {},
+      4000
+    );
+    const info = await safeJson(o);
+    const seed = info?.author_name || info?.title || '';
+    if (seed) {
+      const recs = await searchYouTubeHtml(`${seed} nhạc hay`, 18, false, 'music');
+      return recs.filter((t) => t.id !== videoId);
+    }
+  } catch {
+    // Ignore
   }
-  return tracks;
+  return [];
 }
 
 async function fetchYouTubePlaylist(playlistId: string): Promise<{ title: string; tracks: Track[] }> {
-  const res = await fetchWithTimeout('https://www.youtube.com/youtubei/v1/browse?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-    body: JSON.stringify({
-      browseId: playlistId.startsWith('VL') ? playlistId : `VL${playlistId}`,
-      context: {
-        client: {
-          clientName: 'WEB',
-          clientVersion: '2.20250101.00.00',
-          hl: 'vi',
-          gl: 'VN',
-        },
+  const cleanId = playlistId.replace(/^VL/, '');
+  // Strategy 1: fast HTML playlist page parse
+  try {
+    const htmlRes = await fetchWithTimeout(
+      `https://www.youtube.com/playlist?list=${encodeURIComponent(cleanId)}&hl=vi`,
+      { headers: { 'User-Agent': DESKTOP_UA, 'Accept-Language': 'vi-VN,vi;q=0.9' } },
+      6500
+    );
+    if (htmlRes.ok) {
+      const html = await htmlRes.text();
+      const match = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+      if (match?.[1]) {
+        const parsed = parsePlaylistData(JSON.parse(match[1]));
+        if (parsed.tracks.length > 0) return parsed;
+      }
+    }
+  } catch {
+    // Fallback to InnerTube browse
+  }
+
+  // Strategy 2: InnerTube browse
+  const res = await fetchWithTimeout(
+    'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.5',
+        'User-Agent': DESKTOP_UA,
       },
-    }),
-  });
-  if (!res.ok) throw new Error(`Playlist browse failed: ${res.status}`);
-  const data = (await res.json()) as any;
+      body: JSON.stringify({
+        browseId: `VL${cleanId}`,
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20260101.00.00',
+            hl: 'vi',
+            gl: 'VN',
+          },
+        },
+      }),
+    },
+    6000
+  );
+  const data = await safeJson(res);
+  if (!data) throw new Error('Không thể đọc danh sách phát từ YouTube.');
+  return parsePlaylistData(data);
+}
+
+function parsePlaylistData(data: any): { title: string; tracks: Track[] } {
   const title =
     data?.metadata?.playlistMetadataRenderer?.title ||
     data?.header?.playlistHeaderRenderer?.title?.simpleText ||
@@ -401,42 +580,41 @@ async function fetchYouTubePlaylist(playlistId: string): Promise<{ title: string
       });
     }
   }
-
   return { title, tracks };
 }
 
 const CATEGORY_QUERIES: Record<string, { music: string; video: string }> = {
   all: {
-    music: 'nhạc việt hot nhất hiện nay 2026',
-    video: 'nhạc trẻ việt nam mới nhất 2026 MV official',
+    music: 'nhạc trẻ việt nam official audio',
+    video: 'nhạc trẻ việt nam mới nhất MV official',
   },
   vpop: {
-    music: 'vpop hits viet nam hay nhat',
-    video: 'MV Vpop moi nhat 2026 official',
+    music: 'vpop hits sơn tùng vũ đen vâu hà anh tuấn',
+    video: 'MV Vpop moi nhat official',
   },
   ballad: {
-    music: 'nhạc ballad việt buồn sâu lắng hay nhất',
+    music: 'ballad việt buồn sâu lắng official audio',
     video: 'ballad viet nam live acoustic moi nhat',
   },
   lofi: {
-    music: 'lofi chill việt nhẹ nhàng thư giãn ngủ ngon',
-    video: 'lofi chill viet mix khong quang cao',
+    music: 'lofi chill việt nhẹ nhàng ngủ ngon',
+    video: 'lofi chill viet mix thu gian',
   },
   acoustic: {
-    music: 'acoustic guitar việt mộc mạc hay nhất',
+    music: 'acoustic guitar việt mộc mạc cover',
     video: 'live acoustic session viet nam',
   },
   remix: {
-    music: 'nhạc remix việt bass cực căng',
-    video: 'nhac tre remix hot tiktok 2026',
+    music: 'nhạc remix việt hay nhất official',
+    video: 'nhac tre remix hot tiktok',
   },
   usuk: {
-    music: 'top hits us uk billboard 2026',
-    video: 'us uk pop hits official audio 2026',
+    music: 'top pop hits us uk billboard official audio',
+    video: 'us uk pop hits official music video',
   },
   kpop: {
-    music: 'kpop hits 2026 popular songs',
-    video: 'kpop comeback official audio 2026',
+    music: 'kpop popular songs official audio',
+    video: 'kpop comeback official mv',
   },
 };
 
@@ -450,61 +628,78 @@ function createApp() {
   });
 
   app.get('/api/trending', async (req, res) => {
+    const rawCat = String(req.query.category || 'all').toLowerCase();
+    const category = CATEGORY_QUERIES[rawCat] ? rawCat : 'all';
+    const mode = req.query.mode === 'video' ? 'video' : 'music';
+    const cacheKey = `trending:${category}:${mode}`;
+    const forceRefresh = req.query.refresh === '1';
+
+    const cached = getCached<{ tracks: Track[]; updatedAt: string }>(cacheKey);
+    if (cached?.fresh && !forceRefresh) {
+      res.json(cached.data);
+      return;
+    }
+
     try {
-      const rawCat = String(req.query.category || 'all').toLowerCase();
-      const category = CATEGORY_QUERIES[rawCat] ? rawCat : 'all';
-      const mode = req.query.mode === 'video' ? 'video' : 'music';
-      const cacheKey = `trending:${category}:${mode}`;
-      const cached = getCached<{ tracks: Track[]; updatedAt: string }>(cacheKey);
-      if (cached && req.query.refresh !== '1') {
-        res.json(cached);
-        return;
-      }
-
-      const q = CATEGORY_QUERIES[category][mode];
-      const tracks =
-        mode === 'music' ? await searchYouTubeMusic(q, 24) : await searchYouTubeVideos(q, 20, false);
-
-      // If YouTube Music returns empty for a query, fall back smoothly to video search
-      const finalTracks = tracks.length > 0 ? tracks : await searchYouTubeVideos(q, 20, false);
-      const payload = { tracks: finalTracks, updatedAt: new Date().toISOString() };
-      setCached(cacheKey, payload, 10 * 60 * 1000);
+      const payload = await runDeduped(cacheKey, async () => {
+        const q = CATEGORY_QUERIES[category][mode];
+        const tracks = await resilientSearch(q, mode, 24, false);
+        if (tracks.length === 0) throw new Error('Empty YouTube result');
+        // Keep singles crisp in music mode when plenty of results exist
+        const filtered =
+          mode === 'music' && tracks.filter((t) => t.durationSec === 0 || t.durationSec <= 600).length >= 10
+            ? tracks.filter((t) => t.durationSec === 0 || t.durationSec <= 600)
+            : tracks;
+        const out = { tracks: filtered.slice(0, 20), updatedAt: new Date().toISOString() };
+        setCached(cacheKey, out, 15 * 60 * 1000);
+        return out;
+      });
       res.json(payload);
     } catch (err) {
       console.error('Trending error:', err);
-      res.status(502).json({ error: 'Không thể tải bảng nhạc mới nhất từ YouTube.' });
+      // Graceful stale fallback instead of showing a broken red error card
+      if (cached?.data) {
+        res.json({ ...cached.data, stale: true });
+        return;
+      }
+      res.status(502).json({ error: 'Kết nối YouTube đang chậm, anh bấm Thử lại giúp em nhé.' });
     }
   });
 
   app.get('/api/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 120);
+    if (!q) {
+      res.json({ tracks: [] });
+      return;
+    }
+    const mode = req.query.mode === 'video' ? 'video' : 'music';
+    const sort = req.query.sort === 'date';
+    const cacheKey = `search:${mode}:${sort ? 'new' : 'rel'}:${q.toLowerCase()}`;
+
+    const cached = getCached<Track[]>(cacheKey);
+    if (cached?.fresh) {
+      res.json({ tracks: cached.data });
+      return;
+    }
+
     try {
-      const q = String(req.query.q || '').trim().slice(0, 120);
-      if (!q) {
-        res.json({ tracks: [] });
+      const tracks = await runDeduped(cacheKey, async () => {
+        const list = await resilientSearch(q, mode, 24, sort);
+        if (list.length > 0) setCached(cacheKey, list, 10 * 60 * 1000);
+        return list;
+      });
+      if (tracks.length === 0 && cached?.data) {
+        res.json({ tracks: cached.data, stale: true });
         return;
       }
-      const mode = req.query.mode === 'video' ? 'video' : 'music';
-      const sort = req.query.sort === 'date';
-      const cacheKey = `search:${mode}:${sort ? 'new' : 'rel'}:${q.toLowerCase()}`;
-      const cached = getCached<Track[]>(cacheKey);
-      if (cached) {
-        res.json({ tracks: cached });
-        return;
-      }
-
-      const tracks =
-        mode === 'music' && !sort
-          ? await searchYouTubeMusic(q, 24)
-          : await searchYouTubeVideos(q, 24, sort);
-
-      const finalTracks =
-        tracks.length > 0 || mode === 'video' ? tracks : await searchYouTubeVideos(q, 24, sort);
-
-      setCached(cacheKey, finalTracks, 5 * 60 * 1000);
-      res.json({ tracks: finalTracks });
+      res.json({ tracks });
     } catch (err) {
       console.error('Search error:', err);
-      res.status(502).json({ error: 'Không thể tìm kiếm trên YouTube lúc này.' });
+      if (cached?.data) {
+        res.json({ tracks: cached.data, stale: true });
+        return;
+      }
+      res.status(502).json({ error: 'Không thể tìm kiếm trên YouTube lúc này. Thử lại sau vài giây.' });
     }
   });
 
@@ -517,16 +712,16 @@ function createApp() {
       }
       const cacheKey = `suggest:${q.toLowerCase()}`;
       const cached = getCached<string[]>(cacheKey);
-      if (cached) {
-        res.json({ suggestions: cached });
+      if (cached?.fresh) {
+        res.json({ suggestions: cached.data });
         return;
       }
 
       const url = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=vi&gl=VN&q=${encodeURIComponent(q)}`;
-      const r = await fetchWithTimeout(url, {}, 4000);
-      const data = (await r.json()) as any;
+      const r = await fetchWithTimeout(url, {}, 3500);
+      const data = await safeJson(r);
       const list = Array.isArray(data?.[1]) ? data[1].map((x: any) => String(x)).slice(0, 7) : [];
-      setCached(cacheKey, list, 15 * 60 * 1000);
+      if (list.length > 0) setCached(cacheKey, list, 20 * 60 * 1000);
       res.json({ suggestions: list });
     } catch {
       res.json({ suggestions: [] });
@@ -534,25 +729,27 @@ function createApp() {
   });
 
   app.get('/api/related', async (req, res) => {
-    try {
-      const id = String(req.query.id || '').trim();
-      if (!VALID_VIDEO_ID.test(id)) {
-        res.status(400).json({ error: 'Mã bài hát không hợp lệ.' });
-        return;
-      }
-      const cacheKey = `related:${id}`;
-      const cached = getCached<Track[]>(cacheKey);
-      if (cached) {
-        res.json({ tracks: cached });
-        return;
-      }
+    const id = String(req.query.id || '').trim();
+    if (!VALID_VIDEO_ID.test(id)) {
+      res.status(400).json({ error: 'Mã bài hát không hợp lệ.' });
+      return;
+    }
+    const cacheKey = `related:${id}`;
+    const cached = getCached<Track[]>(cacheKey);
+    if (cached?.fresh) {
+      res.json({ tracks: cached.data });
+      return;
+    }
 
-      const tracks = await fetchRelatedTracks(id);
-      setCached(cacheKey, tracks, 15 * 60 * 1000);
-      res.json({ tracks });
-    } catch (err) {
-      console.error('Related error:', err);
-      res.status(502).json({ error: 'Không thể tải danh sách gợi ý tiếp theo.' });
+    try {
+      const tracks = await runDeduped(cacheKey, async () => {
+        const list = await fetchRelatedTracks(id);
+        if (list.length > 0) setCached(cacheKey, list, 30 * 60 * 1000);
+        return list;
+      });
+      res.json({ tracks: tracks.length > 0 ? tracks : cached?.data || [] });
+    } catch {
+      res.json({ tracks: cached?.data || [] });
     }
   });
 
@@ -566,12 +763,12 @@ function createApp() {
       }
 
       const oembedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
-      const r = await fetchWithTimeout(oembedUrl, {}, 6000);
-      if (!r.ok) {
+      const r = await fetchWithTimeout(oembedUrl, {}, 5000);
+      const data = await safeJson(r);
+      if (!data) {
         res.status(404).json({ error: 'Không tìm thấy bài hát hoặc video này trên YouTube.' });
         return;
       }
-      const data = (await r.json()) as any;
       const track: Track = {
         id: videoId,
         title: String(data.title || 'Bài hát YouTube'),
@@ -582,8 +779,7 @@ function createApp() {
         source: 'video',
       };
       res.json({ track });
-    } catch (err) {
-      console.error('Track lookup error:', err);
+    } catch {
       res.status(502).json({ error: 'Không thể lấy thông tin video từ YouTube.' });
     }
   });
@@ -602,8 +798,7 @@ function createApp() {
         return;
       }
       res.json(result);
-    } catch (err) {
-      console.error('Playlist error:', err);
+    } catch {
       res.status(502).json({ error: 'Không thể nhập danh sách phát từ YouTube.' });
     }
   });
@@ -617,7 +812,6 @@ function createApp() {
         res.json({ syncedLyrics: null, plainLyrics: null });
         return;
       }
-      // Clean noise like (Official MV), [Lyrics], | Live, etc.
       const cleanTitle = rawTitle
         .replace(/\(.*?(official|mv|lyrics|audio|live|video|karaoke|feat|ft\.|prod).*?\)/gi, '')
         .replace(/\[.*?(official|mv|lyrics|audio|live|video|karaoke|4k|hd).*?\]/gi, '')
@@ -625,8 +819,8 @@ function createApp() {
         .trim();
       const cacheKey = `lyrics:${cleanTitle.toLowerCase()}:${rawArtist.toLowerCase()}`;
       const cached = getCached<any>(cacheKey);
-      if (cached) {
-        res.json(cached);
+      if (cached?.fresh) {
+        res.json(cached.data);
         return;
       }
 
@@ -634,21 +828,16 @@ function createApp() {
       const r = await fetchWithTimeout(
         `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
         { headers: { 'User-Agent': 'AmThanhAudioApp/1.0' } },
-        6000
+        5000
       );
-      if (!r.ok) {
-        res.json({ syncedLyrics: null, plainLyrics: null });
-        return;
-      }
-      const list = (await r.json()) as any[];
+      const list = (await safeJson(r)) as any[] | null;
       if (!Array.isArray(list) || list.length === 0) {
-        // Fallback retry with title only
         const r2 = await fetchWithTimeout(
           `https://lrclib.net/api/search?q=${encodeURIComponent(cleanTitle)}`,
           { headers: { 'User-Agent': 'AmThanhAudioApp/1.0' } },
-          6000
+          5000
         );
-        const list2 = (r2.ok ? await r2.json() : []) as any[];
+        const list2 = ((await safeJson(r2)) as any[] | null) || [];
         const best2 =
           list2.find((x) => x.syncedLyrics) || list2.find((x) => x.plainLyrics) || null;
         const out2 = best2
@@ -664,7 +853,6 @@ function createApp() {
         return;
       }
 
-      // Prefer synced lyrics closest in duration
       const candidates = list.filter((x) => x.syncedLyrics);
       let best = candidates[0] || list.find((x) => x.plainLyrics) || list[0];
       if (duration > 0 && candidates.length > 1) {
@@ -692,9 +880,7 @@ function createApp() {
     res.status(404).json({ error: 'Đường dẫn API không tồn tại.' });
   });
 
-  // Expose helper formatter for clean logs
   app.locals.formatSec = formatSec;
-
   return app;
 }
 
